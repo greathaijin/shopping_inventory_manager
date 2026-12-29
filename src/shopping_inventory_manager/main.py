@@ -19,21 +19,6 @@ from .models import (
 )
 from .mcp_server import mcp
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    init_db(seed=True)
-    async with mcp.session_manager.run():
-        yield
-
-app = FastAPI(
-    title="Shopping & Inventory Manager API",
-    description="買い物リストと備品管理（階層型保管場所・動線ソート対応）",
-    version="0.1.0",
-    lifespan=lifespan
-)
-
-# MCP over Streamable HTTP. Keep it token-protected; do not expose a write-capable
-# endpoint without an explicit secret configured in app.env.
 allowed_mcp_hosts = [
     entry.strip()
     for entry in os.getenv(
@@ -52,6 +37,20 @@ mcp_http = mcp.streamable_http_app(
         allowed_origins=[],
     ),
 )
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db(seed=True)
+    async with mcp_http.router.lifespan_context(mcp_http):
+        yield
+
+app = FastAPI(
+    title="Shopping & Inventory Manager API",
+    description="買い物リストと備品管理（階層型保管場所・動線ソート対応）",
+    version="0.1.0",
+    lifespan=lifespan
+)
+
 app.mount("/mcp", mcp_http)
 
 @app.middleware("http")
