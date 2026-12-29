@@ -1,0 +1,56 @@
+# Tag push (v*) -> build the arm64 image -> push to GHCR -> deploy on the
+# server's self-hosted runner. Pre-release tags (v1.2.3-rc1) are built only.
+# Setup: docs/deploy.md
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-shopping-inventory-manager
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/greathaijin/shopping_inventory_manager
+
+jobs:
+  build:
+    runs-on: ${{ vars.ARM64_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: [self-hosted, shopping-prod]
+    environment: production
+    permissions:
+      packages: read
+    steps:
+      - name: Deploy
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n%s' "$GITHUB_ACTOR" "$GHCR_TOKEN" | shopping-inventory-manager-deploy "$GITHUB_REF_NAME"
