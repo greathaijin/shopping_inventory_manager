@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Switch Shopping & Inventory Manager to an image tag, then check that it comes up.
+#
+#   shopping-inventory-manager-deploy <tag>
+#
+# Run by the release workflow on the self-hosted runner (or by hand for a
+# manual rollback). A short-lived GHCR login may be passed on stdin as
+# "<user>\n<token>"; it is used for this pull only and never stored.
+# If the new container does not come up, the previous tag is restored and the
+# exit status is 1. Exit status 2 means nothing was changed (bad arguments,
+# registry login or pull failed), so retrying is safe.
+set -euo pipefail
+
+COMPOSE_DIR="${SHOPPING_MANAGER_COMPOSE_DIR:-/srv/shopping-inventory-manager}"
+HEALTH_TIMEOUT="${SHOPPING_MANAGER_HEALTH_TIMEOUT:-180}"
+ENV_FILE="$COMPOSE_DIR/.env"
+SERVICE="app"
+TAG_VAR="SHOPPING_MANAGER_TAG"
+
+die() {
+    echo "shopping-inventory-manager-deploy: $*" >&2
+    exit 2
+}
+
+log() {
+    echo "shopping-inventory-manager-deploy: $*"
+}
+
+[ $# -eq 1 ] || die "usage: shopping-inventory-manager-deploy <tag>"
+tag="$1"
+[[ "${tag:-}" =~ ^v[0-9A-Za-z._-]{1,64}$ ]] || die "tag must look like v1.2.3"
+[ -f "$ENV_FILE" ] || die "$ENV_FILE not found"
+
+exec 9>"$COMPOSE_DIR/.deploy.lock"
+flock -w 600 9 || die "another deploy is still running"
+
+compose() {
+    docker compose --project-directory "$COMPOSE_DIR" "$@"
+}
+
+set_tag() {
+    local value="$1" tmp
+    tmp="$(mktemp "$COMPOSE_DIR/.env.XXXXXX")"
+    if grep -q "^${TAG_VAR}=" "$ENV_FILE"; then
+        sed "s|^${TAG_VAR}=.*|${TAG_VAR}=${value}|" "$ENV_FILE" >"$tmp"
+    else
+        cat "$ENV_FILE" >"$tmp"
+        echo "${TAG_VAR}=${value}" >>"$tmp"
+    fi
+    chmod --reference="$ENV_FILE" "$tmp"
+    mv "$tmp" "$ENV_FILE"
+}
+
+container_ok() {
+    local name deadline state
+    name="$(compose ps --all -q "$SERVICE" | head -n 1 || true)"
+    deadline=$((SECONDS + HEALTH_TIMEOUT))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$name" 2>/dev/null || true)"
+        case "$state" in
+            healthy) return 0 ;;
+            unhealthy | exited | dead) return 1 ;;
+        esac
+        sleep 3
+    done
+    return 1
+}
+
+previous="$(sed -n "s/^${TAG_VAR}=//p" "$ENV_FILE" | tail -n 1)"
+log "$SERVICE: ${previous:-none} -> $tag"
+
+registry_user=""
+token=""
+if [ ! -t 0 ]; then
+    IFS= read -r registry_user || true
+    token="$(head -c 4096 || true)"
+fi
+if [ -n "$registry_user" ] && [ -n "$token" ]; then
+    DOCKER_CONFIG="$(mktemp -d)"
+    export DOCKER_CONFIG
+    trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+    printf '%s' "$token" | docker login ghcr.io -u "$registry_user" --password-stdin >/dev/null \
+        || die "registry login failed"
+fi
+
+image_available() {
+    local image
+    compose pull --quiet "$SERVICE" && return 0
+    image="$(compose config --images | grep "/shopping_inventory_manager:" || true)"
+    [ -n "$image" ] && docker image inspect "$image" >/dev/null 2>&1 || return 1
+    log "pull failed; using the local image $image"
+}
+
+set_tag "$tag"
+if ! image_available; then
+    set_tag "$previous"
+    die "could not pull the image for $tag; kept $previous"
+fi
+if ! compose up -d --no-deps --force-recreate "$SERVICE"; then
+    log "compose could not start $SERVICE on $tag" >&2
+    if [ -n "$previous" ] && [ "$previous" != "$tag" ]; then
+        set_tag "$previous"
+        log "restored $previous in .env" >&2
+    fi
+    exit 1
+fi
+
+if container_ok; then
+    log "$SERVICE is running $tag"
+    exit 0
+fi
+
+log "$SERVICE did not become healthy on $tag" >&2
+compose logs --no-color --tail 50 "$SERVICE" >&2 || true
+if [ -n "$previous" ] && [ "$previous" != "$tag" ]; then
+    set_tag "$previous"
+    if image_available; then
+        log "rolling back to $previous" >&2
+        compose up -d --no-deps --force-recreate "$SERVICE"
+        exit 1
+    fi
+fi
+set_tag "$tag"
+log "no image for the previous tag (${previous:-none}); $SERVICE is left on $tag" >&2
+exit 1

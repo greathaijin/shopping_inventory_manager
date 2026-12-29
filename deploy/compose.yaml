@@ -1,0 +1,27 @@
+name: shopping-inventory-manager
+
+x-logging: &logging
+  driver: journald
+  options:
+    tag: "{{.Name}}"
+
+services:
+  app:
+    image: ghcr.io/greathaijin/shopping_inventory_manager:${SHOPPING_MANAGER_TAG:?set SHOPPING_MANAGER_TAG in .env}
+    container_name: shopping-inventory-manager
+    restart: unless-stopped
+    env_file:
+      - app.env
+    environment:
+      APP_DB_PATH: /data/app.db
+    volumes:
+      - ./data:/data
+    ports:
+      - "${SHOPPING_MANAGER_BIND:-0.0.0.0}:${SHOPPING_MANAGER_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging: *logging
