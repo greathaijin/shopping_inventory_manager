@@ -1,10 +1,14 @@
 from contextlib import asynccontextmanager
+import os
+import secrets
 import uuid
 import json
 from datetime import datetime
 from typing import List, Optional
-from fastapi import FastAPI, Depends, HTTPException, Query
 import sqlite3
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from mcp.server.transport_security import TransportSecuritySettings
 
 from .db import get_db, init_db
 from .models import (
@@ -13,11 +17,13 @@ from .models import (
     ItemResponse, ItemCreate,
     PurchaseItemResponse, PurchaseItemCreate
 )
+from .mcp_server import mcp
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db(seed=True)
-    yield
+    async with mcp.session_manager.run():
+        yield
 
 app = FastAPI(
     title="Shopping & Inventory Manager API",
@@ -25,6 +31,40 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan
 )
+
+# MCP over Streamable HTTP. Keep it token-protected; do not expose a write-capable
+# endpoint without an explicit secret configured in app.env.
+allowed_mcp_hosts = [
+    entry.strip()
+    for entry in os.getenv(
+        "MCP_ALLOWED_HOSTS",
+        "localhost,localhost:*,127.0.0.1,127.0.0.1:*,testserver,testserver:*,100.127.253.104:*,eplekake-med-kanel:*,eplekake-med-kanel.tail93643d.ts.net:*",
+    ).split(",")
+    if entry.strip()
+]
+mcp_http = mcp.streamable_http_app(
+    streamable_http_path="/",
+    json_response=True,
+    stateless_http=True,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_mcp_hosts,
+        allowed_origins=[],
+    ),
+)
+app.mount("/mcp", mcp_http)
+
+@app.middleware("http")
+async def protect_mcp(request: Request, call_next):
+    if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
+        expected = os.getenv("MCP_AUTH_TOKEN", "").strip()
+        if not expected:
+            return JSONResponse({"detail": "MCP endpoint is not configured"}, status_code=503)
+        supplied = request.headers.get("authorization", "")
+        scheme, _, token = supplied.partition(" ")
+        if scheme.lower() != "bearer" or not secrets.compare_digest(token, expected):
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    return await call_next(request)
 
 @app.get("/health")
 def health():
