@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import uuid
 import json
 from datetime import datetime
@@ -13,15 +14,17 @@ from .models import (
     PurchaseItemResponse, PurchaseItemCreate
 )
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db(seed=True)
+    yield
+
 app = FastAPI(
     title="Shopping & Inventory Manager API",
     description="買い物リストと備品管理（階層型保管場所・動線ソート対応）",
-    version="0.1.0"
+    version="0.1.0",
+    lifespan=lifespan
 )
-
-@app.on_event("startup")
-def startup():
-    init_db(seed=True)
 
 @app.get("/health")
 def health():
