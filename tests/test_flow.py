@@ -1,8 +1,10 @@
 import json
 import os
 import re
+import sqlite3
 import tempfile
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 # Give each test run an isolated SQLite database and an explicit MCP secret.
 _test_db_dir = tempfile.TemporaryDirectory(prefix="shopping-manager-test-")
@@ -12,6 +14,7 @@ os.environ.setdefault("MCP_AUTH_TOKEN", "integration-test-token")
 from fastapi.testclient import TestClient
 from shopping_inventory_manager.main import app
 from shopping_inventory_manager.db import init_db
+from shopping_inventory_manager.classification import estimate_category
 
 MCP_URL = "/mcp/"
 MCP_HEADERS = {
@@ -40,6 +43,20 @@ def call_tool(client: TestClient, request_id: int, name: str, arguments: dict) -
 
 
 def test_flow():
+    # Start from the old purchase_items schema to exercise an in-place upgrade.
+    legacy_conn = sqlite3.connect(os.environ["APP_DB_PATH"])
+    legacy_conn.execute(
+        "CREATE TABLE purchase_items (id TEXT PRIMARY KEY, item_id TEXT, custom_name TEXT, "
+        "status TEXT NOT NULL DEFAULT 'pending', quantity INTEGER NOT NULL DEFAULT 1, "
+        "target_store TEXT, custom_url TEXT, memo TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+        "purchased_at TIMESTAMP)"
+    )
+    legacy_conn.execute(
+        "INSERT INTO purchase_items (id, custom_name) VALUES ('pur_legacy', '旧データ')"
+    )
+    legacy_conn.commit()
+    legacy_conn.close()
+
     init_db(seed=True)
     with TestClient(app) as client:
         # REST endpoints remain healthy.
@@ -49,6 +66,46 @@ def test_flow():
         locations = client.get("/locations/tree")
         assert locations.status_code == 200
         assert locations.json()[2]["children"][0]["children"][0]["name"] == "カゴ①"
+
+        # Legacy rows migrate into the default list, while new lists are isolated.
+        shopping_lists = client.get("/shopping-lists")
+        assert shopping_lists.status_code == 200
+        assert shopping_lists.json()[0]["id"] == "list_default"
+        legacy_items = client.get("/purchase-items?status=pending&list_id=list_default").json()
+        assert any(item["id"] == "pur_legacy" for item in legacy_items)
+        second_list = client.post("/shopping-lists", json={"name": "週末の買い物"})
+        assert second_list.status_code == 201, second_list.text
+        second_list_id = second_list.json()["id"]
+        milk = client.post("/purchase-items", json={"custom_name": "牛乳", "list_id": "list_default"})
+        tomato = client.post("/purchase-items", json={"custom_name": "トマト", "list_id": "list_default"})
+        meat = client.post("/purchase-items", json={"custom_name": "鶏肉", "list_id": second_list_id})
+        assert milk.status_code == tomato.status_code == meat.status_code == 201
+        assert milk.json()["category_name"] == "卵・乳製品"
+        assert milk.json()["category_estimation_source"] == "heuristic"
+        assert tomato.json()["category_name"] == "野菜"
+        assert meat.json()["category_name"] == "肉"
+        ordered = client.get("/purchase-items?status=pending&list_id=list_default").json()
+        assert [item["category_name"] for item in ordered[:2]] == ["野菜", "卵・乳製品"]
+        assert all(item["id"] != meat.json()["id"] for item in ordered)
+        isolated = client.get(f"/purchase-items?status=pending&list_id={second_list_id}").json()
+        assert [item["item_name"] for item in isolated] == ["鶏肉"]
+        assert client.delete("/shopping-lists/list_default").status_code == 400
+        assert client.delete(f"/shopping-lists/{second_list_id}").status_code == 204
+        assert client.get(f"/purchase-items?status=pending&list_id={second_list_id}").json() == []
+        invalid_list = client.post("/purchase-items", json={"custom_name": "不明リスト", "list_id": "missing"})
+        assert invalid_list.status_code == 404
+
+        # Jev Choice classification is used when configured; no external request is made here.
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {"answers": {"aisle": {"choice": "cat_veg", "confidence": 0.83}}}
+        categories_data = client.get("/categories").json()
+        with patch.dict(os.environ, {"TYPESAFE_API_KEY": "test-key"}), patch(
+            "shopping_inventory_manager.classification.httpx.post", return_value=response
+        ) as jev_post:
+            jev_result = estimate_category("未知の青果", categories_data)
+        assert jev_result == {"category_id": "cat_veg", "source": "jev", "confidence": 0.83}
+        assert jev_post.call_args.kwargs["json"]["questions"]["aisle"]["type"] == "choice"
 
         # MCP stays closed if no server-side secret is configured.
         configured_token = os.environ.pop("MCP_AUTH_TOKEN", None)
@@ -76,6 +133,8 @@ def test_flow():
         tool_names = {tool["name"] for tool in mcp_request(client, 2, "tools/list")["tools"]}
         assert {
             "get_shopping_list",
+            "list_shopping_lists",
+            "create_shopping_list",
             "add_to_shopping_list",
             "update_purchase_status",
             "list_inventory",
@@ -110,7 +169,7 @@ def test_flow():
         assert "MCP単発テスト品" in added
         listed = call_tool(client, 6, "get_shopping_list", {"status": "pending"})
         assert "MCP単発テスト品 ×2" in listed
-        match = re.search(r"ID: (pur_[A-Za-z0-9]+)", listed)
+        match = re.search(r"MCP単発テスト品 ×2.*\(ID: (pur_[A-Za-z0-9]+)\)", listed)
         assert match, listed
         purchase_id = match.group(1)
 
@@ -128,6 +187,13 @@ def test_flow():
 
         options = call_tool(client, 10, "list_categories_and_locations", {})
         assert "野菜" in options and "キッチン → 食料品ワゴン → カゴ①" in options
+        created_list = call_tool(client, 11, "create_shopping_list", {"name": "MCP専用リスト"})
+        list_match = re.search(r"ID: (list_[A-Za-z0-9]+)", created_list)
+        assert list_match, created_list
+        mcp_list_id = list_match.group(1)
+        call_tool(client, 12, "add_to_shopping_list", {"name": "鮭", "list_id": mcp_list_id})
+        selected_list = call_tool(client, 13, "get_shopping_list", {"list_id": mcp_list_id})
+        assert "MCP専用リスト" in selected_list and "[魚] 鮭 (推定)" in selected_list
 
     print("All REST + MCP Streamable HTTP integration tests passed.")
 

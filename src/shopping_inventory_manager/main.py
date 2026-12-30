@@ -4,7 +4,7 @@ import secrets
 import uuid
 import json
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, List, Optional
 import sqlite3
 from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, Query, Request
@@ -18,8 +18,10 @@ from .models import (
     CategoryResponse, CategoryCreate,
     LocationResponse, LocationCreate, LocationTreeNode,
     ItemResponse, ItemCreate,
-    PurchaseItemResponse, PurchaseItemCreate
+    PurchaseItemResponse, PurchaseItemCreate,
+    ShoppingListCreate, ShoppingListResponse
 )
+from .classification import estimate_category
 from .mcp_server import mcp
 
 allowed_mcp_hosts = [
@@ -169,74 +171,105 @@ def create_item(item: ItemCreate, conn: sqlite3.Connection = Depends(get_db)):
         d["spec"] = json.loads(d["spec"])
     return d
 
-# --- Purchase Items (買い物リスト: 動線ソート) ---
-@app.get("/purchase-items", response_model=List[PurchaseItemResponse])
-def list_purchase_items(status: Optional[str] = "pending", conn: sqlite3.Connection = Depends(get_db)):
-    query = (
-        "SELECT p.*, "
-        "COALESCE(i.name, p.custom_name) AS item_name, "
-        "c.name AS category_name, "
-        "COALESCE(c.sort_order, 999) AS category_sort_order "
-        "FROM purchase_items p "
-        "LEFT JOIN items i ON p.item_id = i.id "
-        "LEFT JOIN categories c ON i.category_id = c.id "
-    )
-    params = []
-    if status:
-        query += " WHERE p.status = ?"
-        params.append(status)
-    # 動線ソート (category_sort_order ASC, item_name ASC)
-    query += " ORDER BY category_sort_order ASC, item_name ASC"
-    rows = conn.execute(query, params).fetchall()
-    return [dict(r) for r in rows]
+# --- Shopping Lists ---
+@app.get("/shopping-lists", response_model=List[ShoppingListResponse])
+def list_shopping_lists(conn: sqlite3.Connection = Depends(get_db)):
+    rows = conn.execute("SELECT * FROM shopping_lists ORDER BY created_at, name").fetchall()
+    return [dict(row) for row in rows]
 
-@app.post("/purchase-items", response_model=PurchaseItemResponse)
+@app.post("/shopping-lists", response_model=ShoppingListResponse, status_code=201)
+def create_shopping_list(data: ShoppingListCreate, conn: sqlite3.Connection = Depends(get_db)):
+    name = data.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="List name cannot be blank")
+    list_id = data.id or f"list_{uuid.uuid4().hex[:12]}"
+    try:
+        conn.execute("INSERT INTO shopping_lists (id, name) VALUES (?, ?)", (list_id, name))
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="Shopping list ID already exists") from exc
+    return dict(conn.execute("SELECT * FROM shopping_lists WHERE id = ?", (list_id,)).fetchone())
+
+@app.delete("/shopping-lists/{list_id}", status_code=204)
+def delete_shopping_list(list_id: str, conn: sqlite3.Connection = Depends(get_db)):
+    if list_id == "list_default":
+        raise HTTPException(status_code=400, detail="The default shopping list cannot be deleted")
+    conn.execute("DELETE FROM purchase_items WHERE list_id = ?", (list_id,))
+    cursor = conn.execute("DELETE FROM shopping_lists WHERE id = ?", (list_id,))
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+    conn.commit()
+    return None
+
+# --- Purchase Items (複数リスト・売場動線順) ---
+_PURCHASE_SELECT = (
+    "SELECT p.*, COALESCE(i.name, p.custom_name) AS item_name, "
+    "c.name AS category_name, COALESCE(c.sort_order, 999) AS category_sort_order "
+    "FROM purchase_items p "
+    "LEFT JOIN items i ON p.item_id = i.id "
+    "LEFT JOIN categories c ON c.id = COALESCE(i.category_id, p.estimated_category_id) "
+)
+
+@app.get("/purchase-items", response_model=List[PurchaseItemResponse])
+def list_purchase_items(
+    status: Optional[str] = "pending",
+    list_id: str = "list_default",
+    conn: sqlite3.Connection = Depends(get_db),
+):
+    query = _PURCHASE_SELECT + " WHERE p.list_id = ?"
+    params: list[Any] = [list_id]
+    if status:
+        query += " AND p.status = ?"
+        params.append(status)
+    query += " ORDER BY category_sort_order ASC, item_name COLLATE NOCASE ASC"
+    rows = conn.execute(query, params).fetchall()
+    return [dict(row) for row in rows]
+
+@app.post("/purchase-items", response_model=PurchaseItemResponse, status_code=201)
 def add_purchase_item(p: PurchaseItemCreate, conn: sqlite3.Connection = Depends(get_db)):
-    if not p.item_id and not p.custom_name:
+    if not p.item_id and not (p.custom_name and p.custom_name.strip()):
         raise HTTPException(status_code=400, detail="Either item_id or custom_name must be provided")
+    if not conn.execute("SELECT 1 FROM shopping_lists WHERE id = ?", (p.list_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+    if p.item_id:
+        item = conn.execute("SELECT id, name, category_id FROM items WHERE id = ?", (p.item_id,)).fetchone()
+        if not item:
+            raise HTTPException(status_code=400, detail="Item not found")
+        item_name = item["name"]
+        estimate = None
+        if not item["category_id"]:
+            cats = [dict(row) for row in conn.execute("SELECT id, name, sort_order FROM categories ORDER BY sort_order, name")]
+            estimate = estimate_category(item_name, cats)
+    else:
+        item_name = p.custom_name.strip()
+        cats = [dict(row) for row in conn.execute("SELECT id, name, sort_order FROM categories ORDER BY sort_order, name")]
+        estimate = estimate_category(item_name, cats)
     pid = p.id or f"pur_{uuid.uuid4().hex[:8]}"
     try:
         conn.execute(
-            "INSERT INTO purchase_items (id, item_id, custom_name, status, quantity, target_store, custom_url, memo) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (pid, p.item_id, p.custom_name, p.status, p.quantity, p.target_store, p.custom_url, p.memo)
+            "INSERT INTO purchase_items "
+            "(id, item_id, custom_name, status, quantity, target_store, custom_url, memo, list_id, "
+            "estimated_category_id, category_estimation_source, category_estimation_confidence) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (pid, p.item_id, p.custom_name, p.status, p.quantity, p.target_store, p.custom_url, p.memo,
+             p.list_id, estimate["category_id"] if estimate else None,
+             estimate["source"] if estimate else None, estimate["confidence"] if estimate else None),
         )
         conn.commit()
-    except sqlite3.IntegrityError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    
-    row = conn.execute(
-        "SELECT p.*, "
-        "COALESCE(i.name, p.custom_name) AS item_name, "
-        "c.name AS category_name, "
-        "COALESCE(c.sort_order, 999) AS category_sort_order "
-        "FROM purchase_items p "
-        "LEFT JOIN items i ON p.item_id = i.id "
-        "LEFT JOIN categories c ON i.category_id = c.id "
-        "WHERE p.id = ?",
-        (pid,)
-    ).fetchone()
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    row = conn.execute(_PURCHASE_SELECT + " WHERE p.id = ?", (pid,)).fetchone()
     return dict(row)
 
 @app.patch("/purchase-items/{pid}/status", response_model=PurchaseItemResponse)
 def update_purchase_status(pid: str, status: str = Query(..., pattern="^(pending|purchased|skipped)$"), conn: sqlite3.Connection = Depends(get_db)):
     purchased_at = datetime.utcnow().isoformat() if status == "purchased" else None
-    conn.execute(
+    cursor = conn.execute(
         "UPDATE purchase_items SET status = ?, purchased_at = ? WHERE id = ?",
-        (status, purchased_at, pid)
+        (status, purchased_at, pid),
     )
     conn.commit()
-    row = conn.execute(
-        "SELECT p.*, "
-        "COALESCE(i.name, p.custom_name) AS item_name, "
-        "c.name AS category_name, "
-        "COALESCE(c.sort_order, 999) AS category_sort_order "
-        "FROM purchase_items p "
-        "LEFT JOIN items i ON p.item_id = i.id "
-        "LEFT JOIN categories c ON i.category_id = c.id "
-        "WHERE p.id = ?",
-        (pid,)
-    ).fetchone()
-    if not row:
+    if cursor.rowcount == 0:
         raise HTTPException(status_code=404, detail="Not found")
+    row = conn.execute(_PURCHASE_SELECT + " WHERE p.id = ?", (pid,)).fetchone()
     return dict(row)
