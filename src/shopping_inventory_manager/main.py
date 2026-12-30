@@ -18,7 +18,7 @@ from .models import (
     CategoryResponse, CategoryCreate,
     LocationResponse, LocationCreate, LocationTreeNode,
     ItemResponse, ItemCreate,
-    PurchaseItemResponse, PurchaseItemCreate,
+    PurchaseItemResponse, PurchaseItemCreate, PurchaseDetails,
     ShoppingListCreate, ShoppingListResponse
 )
 from .classification import estimate_category
@@ -64,6 +64,10 @@ app.mount("/static", StaticFiles(directory=str(Path(__file__).resolve().parent /
 @app.get("/")
 def root():
     return FileResponse(str(Path(__file__).resolve().parent / "static" / "index.html"))
+
+@app.get("/sw.js", include_in_schema=False)
+def service_worker():
+    return FileResponse(Path(__file__).resolve().parent / "static" / "sw.js", media_type="text/javascript")
 
 @app.middleware("http")
 async def protect_mcp(request: Request, call_next):
@@ -203,12 +207,23 @@ def delete_shopping_list(list_id: str, conn: sqlite3.Connection = Depends(get_db
 
 # --- Purchase Items (複数リスト・売場動線順) ---
 _PURCHASE_SELECT = (
-    "SELECT p.*, COALESCE(i.name, p.custom_name) AS item_name, "
+    "SELECT p.*, COALESCE(i.name, p.custom_name) AS item_name, i.default_url, "
     "c.name AS category_name, COALESCE(c.sort_order, 999) AS category_sort_order "
     "FROM purchase_items p "
     "LEFT JOIN items i ON p.item_id = i.id "
     "LEFT JOIN categories c ON c.id = COALESCE(i.category_id, p.estimated_category_id) "
 )
+
+@app.get("/shopping-checklist", response_model=List[PurchaseItemResponse])
+def shopping_checklist(conn: sqlite3.Connection = Depends(get_db)):
+    """Pending items by aisle across lists, followed by purchases, newest first."""
+    rows = conn.execute(
+        _PURCHASE_SELECT
+        + " WHERE p.status IN ('pending', 'purchased')"
+        " ORDER BY p.status, CASE WHEN p.status = 'purchased' THEN p.purchased_at END DESC,"
+        " category_sort_order, item_name COLLATE NOCASE, p.id"
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 @app.get("/purchase-items", response_model=List[PurchaseItemResponse])
 def list_purchase_items(
@@ -260,6 +275,33 @@ def add_purchase_item(p: PurchaseItemCreate, conn: sqlite3.Connection = Depends(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     row = conn.execute(_PURCHASE_SELECT + " WHERE p.id = ?", (pid,)).fetchone()
     return dict(row)
+
+@app.put("/purchase-items/{pid}/details", response_model=PurchaseItemResponse)
+def replace_purchase_details(pid: str, details: PurchaseDetails, conn: sqlite3.Connection = Depends(get_db)):
+    """Replace shopping details without modifying purchase status or a linked inventory item."""
+    row = conn.execute("SELECT item_id, custom_name FROM purchase_items WHERE id = ?", (pid,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Purchase item not found")
+    if not conn.execute("SELECT 1 FROM shopping_lists WHERE id = ?", (details.list_id,)).fetchone():
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+
+    name = row["custom_name"] if row["item_id"] else (details.custom_name or "").strip()
+    if not row["item_id"] and not name:
+        raise HTTPException(status_code=422, detail="Item name cannot be blank")
+    if name != row["custom_name"]:
+        categories = [dict(r) for r in conn.execute("SELECT * FROM categories ORDER BY sort_order, name")]
+        estimate = estimate_category(name, categories) or {}
+        conn.execute(
+            "UPDATE purchase_items SET custom_name = ?, estimated_category_id = ?, "
+            "category_estimation_source = ?, category_estimation_confidence = ? WHERE id = ?",
+            (name, estimate.get("category_id"), estimate.get("source"), estimate.get("confidence"), pid),
+        )
+    conn.execute(
+        "UPDATE purchase_items SET quantity = ?, target_store = ?, custom_url = ?, memo = ?, list_id = ? WHERE id = ?",
+        (details.quantity, details.target_store, details.custom_url, details.memo, details.list_id, pid),
+    )
+    conn.commit()
+    return dict(conn.execute(_PURCHASE_SELECT + " WHERE p.id = ?", (pid,)).fetchone())
 
 @app.patch("/purchase-items/{pid}/status", response_model=PurchaseItemResponse)
 def update_purchase_status(pid: str, status: str = Query(..., pattern="^(pending|purchased|skipped)$"), conn: sqlite3.Connection = Depends(get_db)):
