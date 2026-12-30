@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>買い物 & 備品管理マネージャー</title>
+    <link rel="manifest" href="/static/manifest.json">
+    <meta name="theme-color" content="#3b82f6">
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 pb-20 md:pb-6">
+    <!-- Header -->
+    <header class="bg-blue-600 text-white shadow-md sticky top-0 z-50">
+        <div class="max-w-4xl mx-auto px-4 py-3 flex justify-between items-center">
+            <h1 class="text-lg font-bold flex items-center gap-2">
+                🛒 買い物 & 在庫管理
+            </h1>
+            <span id="sync-status" class="text-xs bg-blue-500 px-2 py-1 rounded-full">接続中</span>
+        </div>
+    </header>
+
+    <!-- Main Container -->
+    <main class="max-w-4xl mx-auto px-4 py-4 md:grid md:grid-cols-2 md:gap-6">
+        
+        <!-- Tab 1: Shopping List -->
+        <section id="tab-shopping" class="space-y-4 tab-content">
+            <div class="bg-white p-4 rounded-xl shadow-sm border border-slate-100">
+                <h2 class="text-md font-bold mb-3 text-slate-700">🛒 買い物リスト (売場動線順)</h2>
+                
+                <!-- Quick Add Form -->
+                <form id="quick-add-form" class="flex gap-2 mb-4">
+                    <input type="text" id="quick-name" placeholder="品名（例: お惣菜コロッケ、牛乳）" required
+                           class="flex-1 px-3 py-2 border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                    <input type="number" id="quick-qty" value="1" min="1" max="99"
+                           class="w-16 px-2 py-2 border rounded-lg text-sm text-center">
+                    <button type="submit" class="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-blue-700">追加</button>
+                </form>
+
+                <!-- Filter / Status tabs -->
+                <div class="flex gap-2 mb-3 text-xs">
+                    <button onclick="loadShoppingList('pending')" id="btn-pending" class="px-3 py-1.5 rounded-lg bg-blue-100 text-blue-700 font-bold">未購入</button>
+                    <button onclick="loadShoppingList('purchased')" id="btn-purchased" class="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600">購入済み</button>
+                </div>
+
+                <!-- Shopping List Items -->
+                <div id="shopping-list-container" class="space-y-2">
+                    <!-- Dynamically populated -->
+                </div>
+            </div>
+        </section>
+
+        <!-- Tab 2: Inventory & Ledger -->
+        <section id="tab-inventory" class="space-y-4 tab-content hidden md:block">
+            <div class="bg-white p-4 rounded-xl shadow-sm border border-slate-100">
+                <h2 class="text-md font-bold mb-3 text-slate-700">📦 在庫・備品台帳</h2>
+                <div class="flex gap-2 mb-3 text-xs">
+                    <button onclick="loadInventory('')" class="px-2.5 py-1 rounded bg-slate-200 font-semibold">すべて</button>
+                    <button onclick="loadInventory('consumable')" class="px-2.5 py-1 rounded bg-slate-100">消耗品</button>
+                    <button onclick="loadInventory('equipment')" class="px-2.5 py-1 rounded bg-slate-100">備品・家電</button>
+                    <button onclick="loadInventory('wishlist')" class="px-2.5 py-1 rounded bg-slate-100">ほしいもの</button>
+                </div>
+                <div id="inventory-container" class="space-y-2 text-sm">
+                    <!-- Dynamically populated -->
+                </div>
+            </div>
+
+            <!-- Location Tree -->
+            <div class="bg-white p-4 rounded-xl shadow-sm border border-slate-100">
+                <h2 class="text-md font-bold mb-3 text-slate-700">📍 保管場所ツリー</h2>
+                <div id="location-tree-container" class="text-sm space-y-1">
+                    <!-- Dynamically populated -->
+                </div>
+            </div>
+        </section>
+
+        <!-- Tab 3: Register Item Form -->
+        <section id="tab-register" class="space-y-4 tab-content hidden md:block">
+            <div class="bg-white p-4 rounded-xl shadow-sm border border-slate-100">
+                <h2 class="text-md font-bold mb-3 text-slate-700">✍️ 品目マスタ登録</h2>
+                <form id="register-form" class="space-y-3 text-sm">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">品名</label>
+                        <input type="text" id="reg-name" required class="w-full px-3 py-2 border rounded-lg">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">種別</label>
+                        <select id="reg-type" class="w-full px-3 py-2 border rounded-lg">
+                            <option value="consumable">消耗品</option>
+                            <option value="equipment">備品・白物家電</option>
+                            <option value="wishlist">ほしいもの</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">カテゴリ</label>
+                        <select id="reg-category" class="w-full px-3 py-2 border rounded-lg">
+                            <!-- Populated dynamically -->
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">保管場所</label>
+                        <select id="reg-location" class="w-full px-3 py-2 border rounded-lg">
+                            <!-- Populated dynamically -->
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">型番・スペック (JSON, 任意)</label>
+                        <input type="text" id="reg-spec" placeholder='{"model": "NR-F509PX", "maker": "Panasonic"}' class="w-full px-3 py-2 border rounded-lg text-xs font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 mb-1">備考</label>
+                        <textarea id="reg-notes" rows="2" class="w-full px-3 py-2 border rounded-lg"></textarea>
+                    </div>
+                    <button type="submit" class="w-full bg-blue-600 text-white py-2 rounded-lg font-bold hover:bg-blue-700">登録する</button>
+                </form>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 flex justify-around py-2 z-50 shadow-lg">
+        <button onclick="switchTab('shopping')" id="nav-shopping" class="flex flex-col items-center text-blue-600 font-bold text-xs">
+            <span class="text-xl">🛒</span>
+            <span>買い物</span>
+        </button>
+        <button onclick="switchTab('inventory')" id="nav-inventory" class="flex flex-col items-center text-slate-400 font-bold text-xs">
+            <span class="text-xl">📦</span>
+            <span>在庫・台帳</span>
+        </button>
+        <button onclick="switchTab('register')" id="nav-register" class="flex flex-col items-center text-slate-400 font-bold text-xs">
+            <span class="text-xl">➕</span>
+            <span>品目登録</span>
+        </button>
+    </nav>
+
+    <script>
+        let currentStatus = 'pending';
+
+        function switchTab(tab) {
+            document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden', 'md:block'));
+            document.getElementById(`tab-${tab}`).classList.remove('hidden');
+
+            ['shopping', 'inventory', 'register'].forEach(t => {
+                const btn = document.getElementById(`nav-${t}`);
+                if (btn) {
+                    btn.className = t === tab ? 'flex flex-col items-center text-blue-600 font-bold text-xs' : 'flex flex-col items-center text-slate-400 font-bold text-xs';
+                }
+            });
+        }
+
+        async function loadShoppingList(status = 'pending') {
+            currentStatus = status;
+            document.getElementById('btn-pending').className = status === 'pending' ? 'px-3 py-1.5 rounded-lg bg-blue-100 text-blue-700 font-bold' : 'px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600';
+            document.getElementById('btn-purchased').className = status === 'purchased' ? 'px-3 py-1.5 rounded-lg bg-blue-100 text-blue-700 font-bold' : 'px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600';
+
+            try {
+                const res = await fetch(`/purchase-items?status=${status}`);
+                const items = await res.json();
+                const container = document.getElementById('shopping-list-container');
+                
+                if (items.length === 0) {
+                    container.innerHTML = `<p class="text-slate-400 text-sm text-center py-6">リストは空です</p>`;
+                    return;
+                }
+
+                container.innerHTML = items.map(item => `
+                    <div class="flex items-center justify-between p-3 bg-slate-50 border border-slate-100 rounded-lg hover:bg-slate-100 transition">
+                        <div class="flex items-center gap-3">
+                            <input type="checkbox" ${status === 'purchased' ? 'checked' : ''} 
+                                   onchange="toggleStatus('${item.id}', '${status === 'pending' ? 'purchased' : 'pending'}')"
+                                   class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500 cursor-pointer">
+                            <div>
+                                <div class="font-semibold text-slate-800 text-sm ${status === 'purchased' ? 'line-through text-slate-400' : ''}">
+                                    ${item.item_name} <span class="text-xs text-slate-500 font-normal">x${item.quantity}</span>
+                                </div>
+                                <div class="text-xs text-slate-500 flex gap-2">
+                                    <span class="bg-slate-200 px-1.5 py-0.5 rounded text-[10px]">${item.category_name || '単発'}</span>
+                                    ${item.memo ? `<span>📝 ${item.memo}</span>` : ''}
+                                </div>
+                            </div>
+                        </div>
+                        <button onclick="toggleStatus('${item.id}', 'skipped')" class="text-slate-400 hover:text-red-500 text-xs px-2 py-1">✕</button>
+                    </div>
+                `).join('');
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function toggleStatus(id, newStatus) {
+            await fetch(`/purchase-items/${id}/status?status=${newStatus}`, { method: 'PATCH' });
+            loadShoppingList(currentStatus);
+        }
+
+        document.getElementById('quick-add-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const name = document.getElementById('quick-name').value;
+            const quantity = parseInt(document.getElementById('quick-qty').value) || 1;
+            
+            await fetch('/purchase-items', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ custom_name: name, quantity: quantity })
+            });
+            document.getElementById('quick-name').value = '';
+            document.getElementById('quick-qty').value = '1';
+            loadShoppingList('pending');
+        });
+
+        async function loadInventory(type = '') {
+            try {
+                const url = type ? `/items?item_type=${type}` : '/items';
+                const res = await fetch(url);
+                const items = await res.json();
+                const container = document.getElementById('inventory-container');
+                
+                if (items.length === 0) {
+                    container.innerHTML = `<p class="text-slate-400 text-xs">品目がありません</p>`;
+                    return;
+                }
+
+                container.innerHTML = items.map(i => `
+                    <div class="p-2.5 bg-slate-50 border border-slate-100 rounded-lg flex justify-between items-center">
+                        <div>
+                            <div class="font-bold text-slate-700">${i.name}</div>
+                            <div class="text-[11px] text-slate-500">
+                                <span class="bg-blue-50 text-blue-600 px-1 rounded">${i.item_type}</span>
+                                ${i.spec ? `<span class="font-mono ml-1">${JSON.stringify(i.spec)}</span>` : ''}
+                            </div>
+                        </div>
+                        <button onclick="addExistingToShopping('${i.id}')" class="text-xs bg-blue-50 text-blue-600 px-2.5 py-1 rounded hover:bg-blue-100 font-semibold">+ 買い物</button>
+                    </div>
+                `).join('');
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function addExistingToShopping(itemId) {
+            await fetch('/purchase-items', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ item_id: itemId, quantity: 1 })
+            });
+            alert('買い物リストに追加しました！');
+            loadShoppingList('pending');
+        }
+
+        async function loadLocationTree() {
+            try {
+                const res = await fetch('/locations/tree');
+                const tree = await res.json();
+                const container = document.getElementById('location-tree-container');
+                
+                function renderTree(nodes, depth = 0) {
+                    return nodes.map(n => `
+                        <div style="padding-left: ${depth * 12}px;" class="py-1 border-l-2 border-slate-100 ml-1">
+                            <span class="font-semibold text-slate-700">📍 ${n.name}</span>
+                            ${n.description ? `<span class="text-xs text-slate-400 ml-1">(${n.description})</span>` : ''}
+                            ${n.children && n.children.length > 0 ? renderTree(n.children, depth + 1) : ''}
+                        </div>
+                    `).join('');
+                }
+                container.innerHTML = renderTree(tree);
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function loadOptions() {
+            try {
+                const catsRes = await fetch('/categories');
+                const cats = await catsRes.json();
+                document.getElementById('reg-category').innerHTML = cats.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+
+                const locsRes = await fetch('/locations');
+                const locs = await locsRes.json();
+                document.getElementById('reg-location').innerHTML = `<option value="">(指定なし)</option>` + locs.map(l => `<option value="${l.id}">${l.name}</option>`).join('');
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        document.getElementById('register-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const name = document.getElementById('reg-name').value;
+            const item_type = document.getElementById('reg-type').value;
+            const category_id = document.getElementById('reg-category').value;
+            const location_id = document.getElementById('reg-location').value;
+            const specRaw = document.getElementById('reg-spec').value;
+            const notes = document.getElementById('reg-notes').value;
+
+            let spec = null;
+            if (specRaw.trim()) {
+                try { spec = JSON.parse(specRaw); } catch(err) { alert('スペックのJSON形式が不正です'); return; }
+            }
+
+            await fetch('/items', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name, item_type, category_id, location_id, spec, notes })
+            });
+
+            alert('品目を登録しました！');
+            document.getElementById('register-form').reset();
+            loadInventory('');
+            switchTab('inventory');
+        });
+
+        // Initial Load
+        loadShoppingList('pending');
+        loadInventory('');
+        loadLocationTree();
+        loadOptions();
+
+        // Register Service Worker for PWA
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/static/sw.js').catch(err => console.log('SW registration failed', err));
+        }
+    </script>
+</body>
+</html>

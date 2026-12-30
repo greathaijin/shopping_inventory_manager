@@ -6,7 +6,10 @@ import json
 from datetime import datetime
 from typing import List, Optional
 import sqlite3
+from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, Query, Request
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -52,6 +55,13 @@ app = FastAPI(
 )
 
 app.mount("/mcp", mcp_http)
+
+# Static files (PWA Frontend)
+app.mount("/static", StaticFiles(directory=str(Path(__file__).resolve().parent / "static")), name="static")
+
+@app.get("/")
+def root():
+    return FileResponse(str(Path(__file__).resolve().parent / "static" / "index.html"))
 
 @app.middleware("http")
 async def protect_mcp(request: Request, call_next):
