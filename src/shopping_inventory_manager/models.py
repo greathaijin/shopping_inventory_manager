@@ -45,11 +45,21 @@ class ItemResponse(ItemBase):
     created_at: str
     updated_at: str
 
+class ShoppingListCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    id: Optional[str] = None
+
+class ShoppingListResponse(BaseModel):
+    id: str
+    name: str
+    created_at: str
+
 class PurchaseItemBase(BaseModel):
     item_id: Optional[str] = None
     custom_name: Optional[str] = None
     status: str = Field(default='pending', pattern='^(pending|purchased|skipped)$')
-    quantity: int = 1
+    quantity: int = Field(default=1, ge=1)
+    list_id: str = 'list_default'
     target_store: Optional[str] = None
     custom_url: Optional[str] = None
     memo: Optional[str] = None
@@ -65,3 +75,5 @@ class PurchaseItemResponse(PurchaseItemBase):
     item_name: Optional[str] = None
     category_name: Optional[str] = None
     category_sort_order: Optional[int] = None
+    category_estimation_source: Optional[str] = None
+    category_estimation_confidence: Optional[float] = None

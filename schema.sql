@@ -38,15 +38,26 @@ CREATE TABLE IF NOT EXISTS items (
 -- 4. 買い物リスト（purchase_items）
 -- 「今、買うべきもの」のトランザクション
 -- 単発品（アドホック）にも対応できるよう item_id は NULL 許容とし、custom_name を備える
+CREATE TABLE IF NOT EXISTS shopping_lists (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Each purchase belongs to one independently selectable shopping list.
 CREATE TABLE IF NOT EXISTS purchase_items (
     id TEXT PRIMARY KEY,
     item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
     custom_name TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'purchased', 'skipped')),
-    quantity INTEGER NOT NULL DEFAULT 1,
+    quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0),
     target_store TEXT,
     custom_url TEXT,
     memo TEXT,
+    list_id TEXT NOT NULL DEFAULT 'list_default' REFERENCES shopping_lists(id) ON DELETE CASCADE,
+    estimated_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+    category_estimation_source TEXT,
+    category_estimation_confidence REAL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     purchased_at TIMESTAMP
 );

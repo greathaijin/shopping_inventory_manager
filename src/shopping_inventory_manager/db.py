@@ -20,6 +20,22 @@ def init_db(seed: bool = True):
     conn.execute('PRAGMA foreign_keys = ON;')
     with open(SCHEMA_PATH, 'r', encoding='utf-8') as f:
         conn.executescript(f.read())
+    # Migrate databases created before named shopping lists and category estimates.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(purchase_items)")}
+    migrations = {
+        "list_id": "TEXT NOT NULL DEFAULT 'list_default'",
+        "estimated_category_id": "TEXT",
+        "category_estimation_source": "TEXT",
+        "category_estimation_confidence": "REAL",
+    }
+    for column, definition in migrations.items():
+        if column not in columns:
+            conn.execute(f"ALTER TABLE purchase_items ADD COLUMN {column} {definition}")
+    conn.execute(
+        "INSERT OR IGNORE INTO shopping_lists (id, name) VALUES ('list_default', '買い物リスト')"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_purchase_items_list_status ON purchase_items(list_id, status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_purchase_items_estimated_category ON purchase_items(estimated_category_id)")
     if seed and SEED_PATH.exists():
         with open(SEED_PATH, 'r', encoding='utf-8') as f:
             conn.executescript(f.read())
