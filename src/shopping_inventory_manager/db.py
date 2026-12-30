@@ -7,7 +7,9 @@ SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / 'schema.sql'
 SEED_PATH = Path(__file__).resolve().parent.parent.parent / 'seed.sql'
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    # FastAPI may run setup, the handler and cleanup on different worker
+    # threads. Each request still owns a separate connection.
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA foreign_keys = ON;')
     try:
