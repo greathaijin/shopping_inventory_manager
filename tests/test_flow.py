@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 _test_db_dir = tempfile.TemporaryDirectory(prefix="shopping-manager-test-")
 os.environ["APP_DB_PATH"] = str(Path(_test_db_dir.name) / "test.db")
 os.environ.setdefault("MCP_AUTH_TOKEN", "integration-test-token")
+os.environ.pop("TYPESAFE_API_KEY", None)
 
 from fastapi.testclient import TestClient
 from shopping_inventory_manager.main import app
@@ -40,6 +42,65 @@ def call_tool(client: TestClient, request_id: int, name: str, arguments: dict) -
     result = mcp_request(client, request_id, "tools/call", {"name": name, "arguments": arguments})
     assert result.get("isError") is not True, result
     return result["content"][0]["text"]
+
+
+def check_shopping_ui(client: TestClient):
+    # Page startup runs independent reads concurrently.
+    paths = ["/shopping-lists", "/shopping-checklist", "/locations/tree", "/categories", "/items"]
+    with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+        for response in pool.map(client.get, paths * 3):
+            assert response.status_code == 200, response.text
+    assert client.get("/sw.js").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+
+    first = client.post("/shopping-lists", json={"name": "買い出し"}).json()["id"]
+    second = client.post("/shopping-lists", json={"name": "補充"}).json()["id"]
+
+    def add(name, list_id):
+        response = client.post("/purchase-items", json={"custom_name": name, "list_id": list_id})
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    def checklist():
+        return [row for row in client.get("/shopping-checklist").json() if row["list_id"] in (first, second)]
+
+    pasta = add("パスタ", first)
+    veg = add("なす", second)
+    soap = add("ボディソープ", first)
+    add("冷凍かぼちゃ", second)
+    add("牛乳", second)
+    add("鮭", first)
+    add("鶏肉", first)
+    assert [row["category_name"] for row in checklist()] == [
+        "野菜", "魚", "肉", "卵・乳製品", "その他食品", "冷凍食品", "日用品",
+    ]
+    assert client.patch(f"/purchase-items/{pasta}/status?status=purchased").is_success
+    assert client.patch(f"/purchase-items/{soap}/status?status=skipped").is_success
+    rows = checklist()
+    assert rows[-1]["id"] == pasta and rows[-1]["status"] == "purchased"
+    assert len(rows) == 6 and all(row["id"] != soap for row in rows)
+    assert rows[0]["id"] == veg
+
+    path = f"/purchase-items/{pasta}/details"
+    details = {"custom_name": "かぼちゃ", "quantity": 2, "list_id": second,
+               "target_store": "青果店", "custom_url": "https://example.com", "memo": "国産"}
+    edited = client.put(path, json=details).json()
+    assert all(edited[k] == value for k, value in details.items())
+    assert edited["purchased_at"] == rows[-1]["purchased_at"] and edited["category_name"] == "野菜"
+    assert client.put(path, json={**details, "list_id": "missing"}).status_code == 404
+    assert client.put(path, json={**details, "custom_name": "  "}).status_code == 422
+    assert client.patch(f"/purchase-items/{pasta}/status?status=pending").is_success
+    assert checklist()[0]["id"] == pasta and checklist()[0]["purchased_at"] is None
+
+    # An inventory-backed purchase always keeps its master name and link.
+    item = client.post("/items", json={"name": "石けん", "item_type": "consumable",
+                                      "default_url": "https://example.com/soap"}).json()
+    entry = client.post("/purchase-items", json={"item_id": item["id"], "list_id": second}).json()
+    linked = client.put(f"/purchase-items/{entry['id']}/details", json=details).json()
+    assert linked["item_name"] == "石けん" and linked["default_url"] == item["default_url"]
+    assert linked["custom_name"] is None and linked["quantity"] == 2
+    for list_id in (first, second):
+        assert client.delete(f"/shopping-lists/{list_id}").status_code == 204
 
 
 def test_flow():
@@ -94,6 +155,7 @@ def test_flow():
         assert client.get(f"/purchase-items?status=pending&list_id={second_list_id}").json() == []
         invalid_list = client.post("/purchase-items", json={"custom_name": "不明リスト", "list_id": "missing"})
         assert invalid_list.status_code == 404
+        check_shopping_ui(client)
 
         # Jev Choice classification is used when configured; no external request is made here.
         response = Mock()

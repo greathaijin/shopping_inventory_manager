@@ -54,15 +54,17 @@ class ShoppingListResponse(BaseModel):
     name: str
     created_at: str
 
-class PurchaseItemBase(BaseModel):
-    item_id: Optional[str] = None
+class PurchaseDetails(BaseModel):
     custom_name: Optional[str] = None
-    status: str = Field(default='pending', pattern='^(pending|purchased|skipped)$')
     quantity: int = Field(default=1, ge=1)
     list_id: str = 'list_default'
     target_store: Optional[str] = None
     custom_url: Optional[str] = None
     memo: Optional[str] = None
+
+class PurchaseItemBase(PurchaseDetails):
+    item_id: Optional[str] = None
+    status: str = Field(default='pending', pattern='^(pending|purchased|skipped)$')
 
 class PurchaseItemCreate(PurchaseItemBase):
     id: Optional[str] = None
@@ -73,6 +75,7 @@ class PurchaseItemResponse(PurchaseItemBase):
     purchased_at: Optional[str] = None
     # 動線ソート用表示用拡張
     item_name: Optional[str] = None
+    default_url: Optional[str] = None
     category_name: Optional[str] = None
     category_sort_order: Optional[int] = None
     category_estimation_source: Optional[str] = None

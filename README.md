@@ -1,6 +1,14 @@
 # Shopping & Inventory Manager (`shopping_inventory_manager`)
 
-買い物リストと備品管理を行うバックエンドサービスです。FastAPI の REST API に加え、PAW などの MCP クライアントから使える Streamable HTTP MCP endpoint を提供します。
+買い物リストと備品を管理する Web アプリです。PC・スマートフォン向けの画面、FastAPI の REST API、PAW などから使える Streamable HTTP MCP エンドポイントを提供します。
+
+## 画面の使い方
+- **買い物リスト**を開くと、すべてのリストの未購入品が売場順に並びます。チェックを入れると下の「購入済み」に移り、チェックを外すと元の売場に戻ります。購入済みの一覧は折りたためます。
+- **リストの切り替え**は「すべてのリスト」から行います。隣の「＋」で新しいリストを作成できます。全件表示中の追加先は標準の「買い物リスト」です。個別表示中は選択中のリストに追加します。
+- **品目の追加・編集**では、数量のほか、入力欄横の調整ボタンで追加先・購入先・商品リンク・メモを指定できます。各行の鉛筆ボタンから変更や購入の見送りができます。PAW などからの変更は右上の更新ボタンや画面復帰時に読み込みます。
+- **備品管理**では保管場所を階層ごとに作成し、消耗品・備品・ほしいものを買い物リストに追加できます。「品目登録」ではメーカー・型番のほか、任意の仕様を JSON で登録できます。数量は今回の購入数で、保管中の残量は追跡しません。
+
+通信が必要な操作は、サーバーへの保存に成功してから一覧に反映します。HTTPS または localhost では画面の静的ファイルをキャッシュします。オフラインでのデータ参照や更新の予約には対応していません。
 
 ## 主な機能
 - 食品カテゴリの動線順ソート（野菜 → 魚 → 肉 → 卵・乳製品 → その他 → 冷凍食品）。
@@ -31,7 +39,9 @@ MCP_AUTH_TOKEN="$(openssl rand -hex 32)" uv run uvicorn shopping_inventory_manag
 - `GET /locations/tree`
 - `GET, POST /items`
 - `GET, POST /shopping-lists`; `DELETE /shopping-lists/{id}` (default list is protected)
+- `GET /shopping-checklist`（全リストの未購入品を売場順、購入済みを購入日時の降順で取得。見送りは除外）
 - `GET, POST /purchase-items` (`list_id` selects the list; omitted means `list_default`)
+- `PUT /purchase-items/{id}/details`（`custom_name`、`quantity`、`list_id`、`target_store`、`custom_url`、`memo` を置換。購入状態・品目マスタは維持）
 - `PATCH /purchase-items/{id}/status`
 
 REST API の認証は既存実装どおり別途ネットワーク制限が必要です。MCP の Bearer 認証が REST API にも適用されるわけではありません。
