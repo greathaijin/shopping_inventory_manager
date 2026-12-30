@@ -52,7 +52,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Shopping & Inventory Manager API",
     description="買い物リストと備品管理（階層型保管場所・動線ソート対応）",
-    version="0.1.0",
+    version="0.3.1",
     lifespan=lifespan
 )
 
